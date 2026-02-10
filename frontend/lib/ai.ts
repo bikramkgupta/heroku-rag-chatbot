@@ -1,63 +1,31 @@
-import { createHerokuAI } from "./heroku-ai-provider/index.js";
+import { OpenAI } from "openai";
 import { streamText, generateText } from "ai";
 
-// Lazy-load provider and models to avoid build-time errors
-let _heroku: ReturnType<typeof createHerokuAI> | null = null;
+// Gradient AI client configuration
+function getGradientClient() {
+  const baseURL = (process.env.INFERENCE_ENDPOINT || "https://inference.do-ai.run") + "/v1";
+  const apiKey = process.env.MODEL_ACCESS_KEY;
 
-function getHeroku() {
-  if (!_heroku) {
-    _heroku = createHerokuAI({
-      // Chat (Claude) - HEROKU_INFERENCE_TEAL_KEY
-      chatApiKey: process.env.HEROKU_INFERENCE_TEAL_KEY || process.env.INFERENCE_KEY,
-      chatBaseUrl: process.env.HEROKU_INFERENCE_TEAL_URL || process.env.INFERENCE_URL || "https://us.inference.heroku.com",
-      // Embeddings (Cohere) - HEROKU_INFERENCE_GRAY_KEY
-      embeddingsApiKey: process.env.HEROKU_INFERENCE_GRAY_KEY || process.env.EMBEDDING_KEY,
-      embeddingsBaseUrl: process.env.HEROKU_INFERENCE_GRAY_URL || process.env.EMBEDDING_URL || "https://us.inference.heroku.com",
-      // Reranking (Cohere) - HEROKU_INFERENCE_BLUE_KEY
-      rerankingApiKey: process.env.HEROKU_INFERENCE_BLUE_KEY || process.env.RERANKING_KEY,
-      rerankingBaseUrl: process.env.HEROKU_INFERENCE_BLUE_URL || process.env.RERANKING_URL || "https://us.inference.heroku.com",
-    });
+  if (!apiKey) {
+    throw new Error("MODEL_ACCESS_KEY environment variable is required for Gradient AI");
   }
-  return _heroku;
+
+  return new OpenAI({
+    baseURL,
+    apiKey,
+  });
 }
 
-function getRerankingModel() {
-  return getHeroku().reranking("cohere-rerank-3-5");
-}
-
-function getChatModel() {
-  return getHeroku().chat("claude-4-5-sonnet");
-}
-
-// Embedding functions - direct fetch to bypass provider issues
+// Embedding functions using Gradient AI
 export async function embedText(text: string): Promise<number[]> {
   const embeddings = await embedTexts([text]);
   return embeddings[0];
 }
 
-// Sanitize text to avoid WAF blocks (remove code patterns that trigger security filters)
+// Simplified text processing for embeddings (remove overly aggressive sanitization)
 function sanitizeForEmbedding(text: string): string {
   return text
-    // Remove URLs completely
-    .replace(/https?:\/\/[^\s]+/g, '')
-    // Remove email-like patterns
-    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '')
-    // Remove JSX/HTML-like patterns (className=, onClick=, etc.)
-    .replace(/\w+\s*=\s*\{[^}]*\}/g, '')
-    // Remove function calls and arrow functions
-    .replace(/\([^)]*\)\s*=>/g, '')
-    .replace(/\w+\([^)]*\)/g, '')
-    // Remove curly braces and their contents (JSX expressions)
-    .replace(/\{[^}]*\}/g, ' ')
-    // Remove angle brackets (HTML/JSX tags)
-    .replace(/<[^>]*>/g, ' ')
-    // Remove square brackets
-    .replace(/\[[^\]]*\]/g, ' ')
-    // Remove backticks (code blocks)
-    .replace(/`+/g, ' ')
-    // Remove common code keywords that might trigger filters
-    .replace(/\b(const|let|var|function|return|import|export|class|interface|type)\b/g, '')
-    // Normalize whitespace
+    // Normalize whitespace and trim
     .replace(/\s+/g, ' ')
     .trim()
     // Truncate very long texts
@@ -65,39 +33,27 @@ function sanitizeForEmbedding(text: string): string {
 }
 
 export async function embedTexts(texts: string[]): Promise<number[][]> {
-  const apiKey = process.env.HEROKU_INFERENCE_GRAY_KEY || process.env.EMBEDDING_KEY;
-  const url = process.env.HEROKU_INFERENCE_GRAY_URL
-    ? `${process.env.HEROKU_INFERENCE_GRAY_URL}/v1/embeddings`
-    : "https://us.inference.heroku.com/v1/embeddings";
+  const client = getGradientClient();
+  const model = "GTE Large EN v1.5"; // Available Gradient AI embedding model
 
-  // Sanitize texts to avoid WAF blocks
+  // Process texts with light sanitization
   const sanitizedTexts = texts.map(sanitizeForEmbedding);
 
-  const body = JSON.stringify({
-    model: "cohere-embed-multilingual",
-    input: sanitizedTexts,
-  });
+  try {
+    const response = await client.embeddings.create({
+      model,
+      input: sanitizedTexts,
+    });
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body,
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    const debugInfo = `size=${body.length}, resp=${errorText.slice(0, 200)}`;
-    throw new Error(`Embedding failed (${response.status}): ${debugInfo}`);
+    return response.data.map((item: { embedding: number[] }) => item.embedding);
+  } catch (error) {
+    console.error("Embedding error:", error);
+    throw new Error(`Embedding failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
   }
-
-  const data = await response.json();
-  return data.data.map((item: { embedding: number[] }) => item.embedding);
 }
 
-// Reranking function
+// Reranking function - fallback to simple scoring for now
+// Note: Gradient AI may not have reranking models, so we'll implement a simple fallback
 export interface RerankResult {
   index: number;
   relevanceScore: number;
@@ -109,18 +65,29 @@ export async function rerankDocuments(
   documents: string[],
   topN: number = 5
 ): Promise<RerankResult[]> {
-  // Call model directly to avoid AI SDK compatibility issues
-  const result = await getRerankingModel().doRerank({
-    query,
-    documents: { type: "text", values: documents },
-    topN,
+  console.warn("Reranking not available with Gradient AI, using simple text similarity");
+
+  // Simple text similarity scoring based on query term overlap
+  const queryWords = query.toLowerCase().split(/\s+/).filter(w => w.length > 2);
+
+  const documentsWithScores = documents.map((document, index) => {
+    const content = document.toLowerCase();
+    const score = queryWords.reduce((acc, word) => {
+      const matches = (content.match(new RegExp(word, 'g')) || []).length;
+      return acc + matches;
+    }, 0) / queryWords.length;
+
+    return {
+      index,
+      relevanceScore: score,
+      document,
+    };
   });
 
-  return result.ranking.map((r) => ({
-    index: r.index,
-    relevanceScore: r.relevanceScore,
-    document: documents[r.index],
-  }));
+  // Sort by score descending and return top N
+  return documentsWithScores
+    .sort((a, b) => b.relevanceScore - a.relevanceScore)
+    .slice(0, topN);
 }
 
 // Chat functions
@@ -154,95 +121,50 @@ export async function generateRAGResponse(
   query: string,
   context: string
 ): Promise<string> {
-  const { text } = await generateText({
-    model: getChatModel(),
-    system: RAG_SYSTEM_PROMPT,
-    prompt: `Context:\n${context}\n\nQuestion: ${query}`,
+  const client = getGradientClient();
+
+  const response = await client.chat.completions.create({
+    model: "llama3.3-70b-instruct", // Gradient AI chat model
+    messages: [
+      { role: "system", content: RAG_SYSTEM_PROMPT },
+      { role: "user", content: `Context:\n${context}\n\nQuestion: ${query}` },
+    ],
   });
-  return text;
+
+  return response.choices[0].message.content || "";
 }
 
 export async function* streamRAGResponse(
   query: string,
   context: string
 ): AsyncGenerator<string, void, unknown> {
-  const apiKey = process.env.HEROKU_INFERENCE_TEAL_KEY || process.env.INFERENCE_KEY;
-  const url = process.env.HEROKU_INFERENCE_TEAL_URL
-    ? `${process.env.HEROKU_INFERENCE_TEAL_URL}/v1/chat/completions`
-    : "https://us.inference.heroku.com/v1/chat/completions";
+  const client = getGradientClient();
 
-  // Sanitize context to avoid WAF blocks
+  // Sanitize context to avoid potential issues (light sanitization)
   const sanitizedContext = context
-    .replace(/https?:\/\/[^\s]+/g, '')
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/\{[^}]*\}/g, ' ')
-    .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/`+/g, ' ')
-    .replace(/import\s+/gi, '')
-    .replace(/export\s+/gi, '')
-    .replace(/function\s+/gi, '')
-    .replace(/const\s+/gi, '')
-    .replace(/=>/g, '')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 4000);
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "claude-4-5-sonnet",
+  try {
+    const stream = await client.chat.completions.create({
+      model: "llama3.3-70b-instruct",
       messages: [
         { role: "system", content: RAG_SYSTEM_PROMPT },
         { role: "user", content: `Context:\n${sanitizedContext}\n\nQuestion: ${query}` },
       ],
       stream: true,
-    }),
-  });
+    });
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    console.error("[AI] API Error:", response.status, errorText.substring(0, 300));
-    yield `**Error:** API returned ${response.status}. Please try again.`;
-    return;
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) {
-    yield "**Error:** No response body";
-    return;
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      // Handle both "data: " and "data:" formats (Heroku uses no space)
-      if ((line.startsWith("data:") || line.startsWith("data: ")) && !line.includes("[DONE]")) {
-        try {
-          const jsonStr = line.startsWith("data: ") ? line.slice(6) : line.slice(5);
-          if (!jsonStr.trim()) continue;
-          const data = JSON.parse(jsonStr);
-          const content = data.choices?.[0]?.delta?.content;
-          if (content) {
-            yield content;
-          }
-        } catch {
-          // Ignore parse errors
-        }
+    for await (const chunk of stream) {
+      const content = chunk.choices[0]?.delta?.content;
+      if (content) {
+        yield content;
       }
     }
+  } catch (error) {
+    console.error("[AI] Streaming error:", error);
+    yield `**Error:** ${error instanceof Error ? error.message : 'Unknown error'}. Please try again.`;
   }
 }
 
@@ -254,16 +176,20 @@ export async function generateChatResponse(
     ? `${RAG_SYSTEM_PROMPT}\n\n<context>\n${context}\n</context>`
     : "You are a helpful AI assistant.";
 
-  const { text } = await generateText({
-    model: getChatModel(),
-    system: systemPrompt,
-    messages: messages.map((m) => ({
-      role: m.role as "user" | "assistant",
-      content: m.content,
-    })),
+  const client = getGradientClient();
+
+  const response = await client.chat.completions.create({
+    model: "llama3.3-70b-instruct",
+    messages: [
+      { role: "system", content: systemPrompt },
+      ...messages.map((m) => ({
+        role: m.role as "user" | "assistant",
+        content: m.content,
+      })),
+    ],
   });
 
-  return text;
+  return response.choices[0].message.content || "";
 }
 
 export async function* streamChatResponse(
@@ -274,17 +200,30 @@ export async function* streamChatResponse(
     ? `${RAG_SYSTEM_PROMPT}\n\n<context>\n${context}\n</context>`
     : "You are a helpful AI assistant.";
 
-  const result = streamText({
-    model: getChatModel(),
-    system: systemPrompt,
-    messages: messages.map((m) => ({
-      role: m.role as "user" | "assistant",
-      content: m.content,
-    })),
-  });
+  const client = getGradientClient();
 
-  for await (const chunk of result.textStream) {
-    yield chunk;
+  try {
+    const stream = await client.chat.completions.create({
+      model: "llama3.3-70b-instruct",
+      messages: [
+        { role: "system", content: systemPrompt },
+        ...messages.map((m) => ({
+          role: m.role as "user" | "assistant",
+          content: m.content,
+        })),
+      ],
+      stream: true,
+    });
+
+    for await (const chunk of stream) {
+      const content = chunk.choices[0]?.delta?.content;
+      if (content) {
+        yield content;
+      }
+    }
+  } catch (error) {
+    console.error("[AI] Streaming error:", error);
+    yield `**Error:** ${error instanceof Error ? error.message : 'Unknown error'}. Please try again.`;
   }
 }
 

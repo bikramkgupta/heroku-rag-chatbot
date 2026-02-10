@@ -1,0 +1,46 @@
+name: heroku-rag-chatbot
+region: syd1
+
+services:
+  - name: web
+    github:
+      repo: bikramkgupta/heroku-rag-chatbot
+      branch: app_platform
+      deploy_on_push: true
+    dockerfile_path: Dockerfile
+    http_port: 8080
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+
+    envs:
+      # Application configuration
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "8080"
+
+      # Gradient AI configuration
+      - key: INFERENCE_ENDPOINT
+        value: https://inference.do-ai.run
+      - key: MODEL_ACCESS_KEY
+        scope: RUN_TIME
+        type: SECRET
+        value: ${MODEL_ACCESS_KEY}
+      - key: GRADIENT_API_KEY
+        scope: RUN_TIME
+        type: SECRET
+        value: ${GRADIENT_API_KEY}
+
+      # Database configuration (to be filled by Phase B)
+      - key: DATABASE_URL
+        scope: RUN_TIME
+        type: SECRET
+        value: ${DATABASE_URL}
+
+      # NextAuth configuration
+      - key: AUTH_SECRET
+        scope: RUN_TIME
+        type: SECRET
+        value: ${AUTH_SECRET}
+      - key: NEXTAUTH_URL
+        value: ${APP_URL}
